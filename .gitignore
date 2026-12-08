@@ -4,6 +4,7 @@
 jkdb.min.js
 local
 node_modules
+dist
 package-lock.json
 package-lock.json
 yarn.lock

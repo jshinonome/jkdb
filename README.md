@@ -142,11 +142,22 @@ console.log("result: ", res);
 await q.closeAsync();
 ```
 
+### Connection options
+
+- `socketTimeout` sets the socket idle timeout in milliseconds. The default `0` disables the idle timeout.
+- `maxMessageSize` limits incoming wire messages and their decompressed size in bytes. The default is 64 MiB. Set it higher for queries or subscriptions that return larger messages.
+
+## Development
+
+Run `mise install` to install the Node.js and Yarn versions pinned in `mise.toml`. If mise asks for trust during setup, run `mise trust mise.toml` after reviewing the file.
+
+Run `yarn test` for the Vitest unit suite and `yarn integration` for the integration suite. The integration suite requires a working `q` executable on `PATH`. Run `yarn build` to test, emit TypeScript declarations, and create the npm tarball.
+
 ## Date Types
 
 ### Deserialization
 
-Deserialization of long and timestamp can be controlled by QConnection arguments `useBigInt` and `includeNanosecond`.
+`useBigInt` controls the decoding of q longs. Set `timestampFormat` to `'date'`, `'iso'`, or `'nanoseconds'` to choose how q timestamps are returned. An explicit `timestampFormat` takes precedence over `includeNanosecond`. Without either option, timestamps are returned as `Date` objects. The `'nanoseconds'` format returns signed `BigInt` offsets from `2000-01-01T00:00:00Z`.
 
 | k type     | argument          | javascript type | k null                           | infinity | -infinity |
 | ---------- | ----------------- | --------------- | -------------------------------- | -------- | --------- |
@@ -163,6 +174,7 @@ Deserialization of long and timestamp can be controlled by QConnection arguments
 | symbol     |                   | String          | ''                               |          |           |
 | timestamp  |                   | Date            | null                             | null     | null      |
 | timestamp  | includeNanosecond | String          | ''                               | ''       | ''        |
+| timestamp  | timestampFormat `nanoseconds` | BigInt | null                         | null     | null      |
 | month      |                   | String          | null                             | null     | null      |
 | date       |                   | Date            | null                             | null     | null      |
 | date       | dateToMillisecond | Number          | NaN                              | Infinity | -Infinity |
@@ -201,6 +213,7 @@ Deserialization of long and timestamp can be controlled by QConnection arguments
 | String Array    | c                   | char      |
 | String Array    | s                   | symbol    |
 | Date Array      | p                   | timestamp |
+| BigInt Array    | p                   | timestamp nanoseconds since `2000-01-01T00:00:00Z` |
 | Date Array      | d                   | date      |
 | Date Array      | z                   | datetime  |
 

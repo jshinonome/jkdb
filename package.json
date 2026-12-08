@@ -1,6 +1,6 @@
 {
   "name": "jkdb",
-  "version": "1.4.0",
+  "version": "2.0.1",
   "description": "javascript interface for kdb+/q",
   "keywords": [
     "q",
@@ -9,13 +9,17 @@
   ],
   "main": "jkdb.min.js",
   "types": "index.d.ts",
+  "files": [
+    "jkdb.min.js",
+    "index.d.ts"
+  ],
   "scripts": {
-    "test": "jest --testPathPatterns=ipc",
-    "integration": "jest --testPathPatterns=integration",
+    "test": "vitest run --dir test",
+    "integration": "vitest run --dir integration",
     "babel": "babel src -d dist",
-    "typed": "npx tsc",
-    "clean": "rm -f ./*.d.ts jkdb*",
-    "build": "yarn test && yarn clean ; yarn typed && rollup --config && yarn pack"
+    "typed": "tsc",
+    "clean": "rm -f index.d.ts ipc.d.ts jkdb.min.js jkdb-v*.tgz",
+    "build": "yarn test && yarn clean && yarn typed && rollup --config && yarn pack"
   },
   "author": "Jo Shinonome",
   "repository": {
@@ -24,18 +28,17 @@
   },
   "license": "Apache-2.0",
   "devDependencies": {
-    "@babel/core": "^7.29.0",
-    "@babel/plugin-transform-object-rest-spread": "7.28.6",
-    "@babel/preset-env": "^7.29.3",
-    "@rollup/plugin-babel": "^7.0.0",
-    "@types/node": "^25.6.0",
-    "babel-jest": "^30.3.0",
-    "eslint": "^10.3.0",
-    "eslint-plugin-jest": "^29.15.2",
-    "esm": "^3.2.25",
-    "jest": "^30.3.0",
-    "rollup": "^4.60.3",
-    "typescript": "^6.0.3",
-    "@rollup/plugin-terser": "^1.0.0"
+    "@babel/cli": "^8.1.5",
+    "@babel/core": "^8.1.5",
+    "@babel/preset-env": "^8.1.5",
+    "@eslint/js": "^10.0.1",
+    "@rollup/plugin-terser": "^1.1.0",
+    "@types/node": "^26.6.11",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "rollup": "^4.70.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
   }
 }

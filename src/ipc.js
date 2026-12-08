@@ -7,9 +7,13 @@ const INT_NEGATIVE_INFINITY = -2147483647;
 const LONG_NULL = -9223372036854775808n;
 const LONG_POSITIVE_INFINITY = 9223372036854775807n;
 const LONG_NEGATIVE_INFINITY = -9223372036854775807n;
+const TWO_TO_32 = 0x100000000;
 const MS_DIFF = 946684800000;
 const MS_PER_DAY = 86400000;
+const SYMBOL_CACHE_LIMIT = 64;
+const ISO_CACHE_MISS_LIMIT = 32;
 const K_TYPE_CHAR = ' bg xhijefcspmdznuvt';
+const DEFAULT_MAX_MESSAGE_SIZE = 64 * 1024 * 1024;
 
 const SIZE_BY_K_TYPE = {
   1: 1,
@@ -134,31 +138,38 @@ const K103 = {
 /**
  *
  * @param {Buffer} cMsg
+ * @param {number} maxMessageSize
  * @returns {Buffer}
  */
-function decompress(cMsg) {
-  const oLen = cMsg.readInt32LE(8);
+function decompress(cMsg, maxMessageSize) {
+  const oLen = cMsg.readUInt32LE(8);
+  if (oLen < 9 || oLen > maxMessageSize) {
+    throw new RangeError('INVALID_IPC_DECOMPRESSED_LENGTH');
+  }
   const msg = Buffer.alloc(oLen);
   cMsg.copy(msg, 0, 0, 4);
   msg[2] = 0;
   cMsg.copy(msg, 4, 8, 12);
-  let cPos = 12, oPos = 8, xPos = oPos, n = 0, s = 0, r = 0, i = 0, j = 0;
+  let cPos = 12, oPos = 8, xPos = oPos, n = 0, i = 0;
   const x = new Int32Array(256);
   while (oPos < oLen) {
     if (i === 0) {
-      n = cMsg[cPos++];
+      n = cMsg.readUInt8(cPos++);
       i = 1;
     }
-    r = 0;
+    let r = 0;
     if (n & i) {
-      s = x[cMsg[cPos++]];
-      r = cMsg[cPos++];
-      for (j = 0; j < r + 2; j++) {
+      const s = x[cMsg.readUInt8(cPos++)];
+      r = cMsg.readUInt8(cPos++);
+      if (s < 8 || s + 1 >= oPos || r + 2 > oLen - oPos) {
+        throw new RangeError('INVALID_IPC_COMPRESSION_REFERENCE');
+      }
+      for (let j = 0; j < r + 2; j++) {
         msg[oPos + j] = msg[s + j];
       }
       oPos += 2;
     } else {
-      msg[oPos++] = cMsg[cPos++];
+      msg[oPos++] = cMsg.readUInt8(cPos++);
     }
 
     while (xPos < (oPos - 1)) {
@@ -273,29 +284,99 @@ function convertBigI64(bigI64) {
   }
 }
 
+function longToNumber(low, high) {
+  if (high === INT_NULL && low <= 1) {
+    return low === 0 ? NaN : -Infinity;
+  }
+  if (high === INT_POSITIVE_INFINITY && low === 0xffffffff) {
+    return Infinity;
+  }
+  return high * TWO_TO_32 + low;
+}
+
+function timestampFromNanoseconds(ns, format, isoCache) {
+  if (typeof ns !== 'bigint') {
+    return format === 'iso' ? '' : null;
+  }
+  if (format === 'nanoseconds') return ns;
+  const nanosPerMillisecond = 1000000n;
+  if (format === 'date') {
+    const floored = ns < 0n ? ns - (nanosPerMillisecond - 1n) : ns;
+    return new Date(Number(floored / nanosPerMillisecond) + MS_DIFF);
+  }
+  let remainder = ns % nanosPerMillisecond;
+  if (remainder < 0n) remainder += nanosPerMillisecond;
+  const milliseconds = Number((ns - remainder) / nanosPerMillisecond) + MS_DIFF;
+  let prefix;
+  if (isoCache && isoCache.milliseconds === milliseconds) {
+    prefix = isoCache.prefix;
+    isoCache.misses = 0;
+  } else {
+    prefix = new Date(milliseconds).toISOString().slice(0, -1);
+    if (isoCache) {
+      isoCache.milliseconds = milliseconds;
+      isoCache.prefix = prefix;
+      isoCache.misses++;
+    }
+  }
+  return prefix + String(remainder).padStart(6, '0');
+}
+
 /**
  *
  * @param {Buffer} buffer
  * @param {boolean} useBigInt
  * @param {boolean} includeNanosecond
  * @param {boolean} dateToMillisecond
+ * @param {number} maxMessageSize
+ * @param {'date' | 'iso' | 'nanoseconds'} [timestampFormat]
  * @returns {any}
  */
-function deserialize(buffer, useBigInt = false, includeNanosecond = false, dateToMillisecond = false) {
+function deserialize(
+  buffer, useBigInt = false, includeNanosecond = false, dateToMillisecond = false,
+  maxMessageSize = DEFAULT_MAX_MESSAGE_SIZE, timestampFormat = includeNanosecond ? 'iso' : 'date'
+) {
+  if (buffer.length < 9 || buffer.length > maxMessageSize) {
+    throw new RangeError('INVALID_IPC_MESSAGE_LENGTH');
+  }
   let offset = 8;
+  const requireBytes = size => {
+    if (size > buffer.length - offset) {
+      throw new RangeError('TRUNCATED_IPC_MESSAGE');
+    }
+  };
+  const readSymbol = cache => {
+    const start = offset;
+    const end = buffer.indexOf(0, start);
+    if (end === -1) {
+      throw new RangeError('UNTERMINATED_IPC_SYMBOL');
+    }
+    offset = end + 1;
+    const length = end - start;
+    if (!cache || length === 0 || length > 6) return buffer.toString('utf8', start, end);
+
+    // Six bytes and their length fit exactly in a Number.
+    const key = length * 0x1000000000000 + buffer.readUIntLE(start, length);
+    const cached = cache.get(key);
+    if (cached !== undefined) return cached;
+    const symbol = buffer.toString('utf8', start, end);
+    cache.set(key, symbol);
+    return symbol;
+  };
   const readAtomByKType = (kType, useBigInt = false) => {
     switch (kType) {
       case 255:
         // boolean
-        return buffer[offset++] === 1;
+        return buffer.readUInt8(offset++) === 1;
       case 254: {
-        const guid = buffer.subarray(offset, offset + 16).toString('hex');
+        requireBytes(16);
+        const guid = buffer.toString('hex', offset, offset + 16);
         offset += 16;
         return guid;
       }
       case 252:
         // byte
-        return buffer[offset++];
+        return buffer.readUInt8(offset++);
       case 251: {
         // short
         const i16 = buffer.readInt16LE(offset);
@@ -309,9 +390,11 @@ function deserialize(buffer, useBigInt = false, includeNanosecond = false, dateT
         return convertI32(i32);
       }
       case 249: {
-        const bigI64 = convertBigI64(buffer.readBigInt64LE(offset));
+        const value = useBigInt
+          ? convertBigI64(buffer.readBigInt64LE(offset))
+          : longToNumber(buffer.readUInt32LE(offset), buffer.readInt32LE(offset + 4));
         offset += 8;
-        return useBigInt ? bigI64 : Number(bigI64);
+        return value;
       }
       case 248: {
         const real = buffer.readFloatLE(offset);
@@ -324,24 +407,13 @@ function deserialize(buffer, useBigInt = false, includeNanosecond = false, dateT
         return float;
       }
       case 246:
-        return String.fromCharCode(buffer[offset++]);
+        return String.fromCharCode(buffer.readUInt8(offset++));
       // symbol
-      case 245: {
-        const end = buffer.indexOf(0, offset);
-        const sym = buffer.subarray(offset, end).toString();
-        offset = end + 1;
-        return sym;
-      }
+      case 245:
+        return readSymbol();
       // timestamp
-      case 244: {
-        const ns = readAtomByKType(249, true);
-        if (typeof ns === 'bigint') {
-          const date = new Date(Number(ns / 1000000n) + MS_DIFF);
-          return includeNanosecond ? date.toISOString().slice(0, -1) + String(ns % 1000000n).padStart(6, '0') : date;
-        } else {
-          return includeNanosecond ? '' : null;
-        }
-      }
+      case 244:
+        return timestampFromNanoseconds(readAtomByKType(249, true), timestampFormat);
       case 243: {
         const month = readAtomByKType(250);
         return intToTemporal(month, 243);
@@ -381,11 +453,20 @@ function deserialize(buffer, useBigInt = false, includeNanosecond = false, dateT
   const readArray = kType => {
     // skip attribute
     offset++;
-    const n = readAtomByKType(250);
+    const n = buffer.readInt32LE(offset);
+    offset += 4;
+    if (n < 0) {
+      throw new RangeError('INVALID_IPC_LIST_LENGTH');
+    }
+    const size = kType === 0 || kType === 11 ? 1 : SIZE_BY_K_TYPE[kType];
+    if (size === undefined) {
+      throw new Error('UNSUPPORTED_K_LIST - ' + kType);
+    }
+    requireBytes(n * size);
 
     if (kType === 10) {
       // string, char list
-      const str = buffer.subarray(offset, offset + n).toString();
+      const str = buffer.toString('utf8', offset, offset + n);
       offset += n;
       return str;
     }
@@ -399,24 +480,26 @@ function deserialize(buffer, useBigInt = false, includeNanosecond = false, dateT
       }
       return array;
     } else if (kType === 11) {
+      let cache = n >= SYMBOL_CACHE_LIMIT ? new Map() : null;
       for (let i = 0; i < n; i++) {
-        array[i] = readAtomByKType(245);
+        array[i] = readSymbol(cache);
+        if (cache?.size === SYMBOL_CACHE_LIMIT) cache = null;
       }
       return array;
     } else if (kType === 2) {
       for (let i = 0; i < n; i++) {
-        array[i] = buffer.subarray(offset + i * 16, offset + (i + 1) * 16).toString('hex');
+        const start = offset + i * size;
+        array[i] = buffer.toString('hex', start, start + size);
       }
-      offset += 16 * n;
+      offset += size * n;
       return array;
     }
 
     // read fixed length array
     // DataView > Buffer.read > new TypedArray
-    const dv = new DataView(buffer.buffer, offset + buffer.offset, SIZE_BY_K_TYPE[kType] * n);
-    const size = SIZE_BY_K_TYPE[kType];
+    const dv = new DataView(buffer.buffer, buffer.byteOffset + offset, n * size);
     offset += n * size;
-    let i = 0;
+    let i;
     switch (kType) {
       case 1:
         for (i = 0; i < n; i++) {
@@ -448,8 +531,8 @@ function deserialize(buffer, useBigInt = false, includeNanosecond = false, dateT
           }
         } else {
           for (i = 0; i < n; i++) {
-            const bigI64 = dv.getBigInt64(i * size, true);
-            array[i] = Number(convertBigI64(bigI64));
+            const start = i * size;
+            array[i] = longToNumber(dv.getUint32(start, true), dv.getInt32(start + 4, true));
           }
         }
         return array;
@@ -464,17 +547,17 @@ function deserialize(buffer, useBigInt = false, includeNanosecond = false, dateT
         }
         return array;
       // timestamp
-      case 12:
+      case 12: {
+        let isoCache = timestampFormat === 'iso' && n >= ISO_CACHE_MISS_LIMIT
+          ? { milliseconds: NaN, prefix: '', misses: 0 }
+          : null;
         for (i = 0; i < n; i++) {
-          const ns = dv.getBigInt64(i * size, true);
-          if (ns === LONG_NULL || ns === LONG_POSITIVE_INFINITY || ns === LONG_NEGATIVE_INFINITY) {
-            array[i] = includeNanosecond ? '' : null;
-          } else {
-            const date = new Date(Number(ns / 1000000n) + MS_DIFF);
-            array[i] = includeNanosecond ? date.toISOString().slice(0, -1) + String(ns % 1000000n).padStart(6, '0') : date;
-          }
+          const ns = convertBigI64(dv.getBigInt64(i * size, true));
+          array[i] = timestampFromNanoseconds(ns, timestampFormat, isoCache);
+          if (isoCache?.misses === ISO_CACHE_MISS_LIMIT) isoCache = null;
         }
         return array;
+      }
       case 13:
       case 17:
       case 18:
@@ -517,7 +600,7 @@ function deserialize(buffer, useBigInt = false, includeNanosecond = false, dateT
 
   const read = (flipTable = false) => {
     // kType
-    const kType = buffer[offset++];
+    const kType = buffer.readUInt8(offset++);
     if (kType === 128) {
       throw new Error(readAtomByKType(245));
     }
@@ -536,7 +619,7 @@ function deserialize(buffer, useBigInt = false, includeNanosecond = false, dateT
       const isKeyTable = buffer[offset] === 98;
       const k = read();
       // key is not a table, treat value table as a list of dictionaries
-      const v = k[Symbol.for('meta')] ? read() : read(flipTable = true);
+      const v = read(!k[Symbol.for('meta')]);
       if (isKeyTable) {
         for (const [key, value] of Object.entries(v)) {
           k[key] = value;
@@ -596,17 +679,17 @@ function deserialize(buffer, useBigInt = false, includeNanosecond = false, dateT
 
     if (kType === 101) {
       // unary primitive
-      return K101[buffer[offset++]];
+      return K101[buffer.readUInt8(offset++)];
     }
 
     if (kType === 102) {
       // operator
-      return K102[buffer[offset++]];
+      return K102[buffer.readUInt8(offset++)];
     }
 
     if (kType === 103) {
       // iterator
-      return K103[buffer[offset++]];
+      return K103[buffer.readUInt8(offset++)];
     }
 
     if (kType === 104) {
@@ -619,7 +702,7 @@ function deserialize(buffer, useBigInt = false, includeNanosecond = false, dateT
   };
 
   if (buffer[2] === 1) {
-    buffer = decompress(buffer);
+    buffer = decompress(buffer, maxMessageSize);
   }
   return read();
 }
@@ -702,7 +785,7 @@ function calcMsgLength(obj, kType = null) {
     // symbol
     case 11: {
       let length = 6;
-      obj.forEach(item => length += item.length + 1);
+      obj.forEach(item => length += Buffer.byteLength(item, 'utf8') + 1);
       return length;
     }
     case 10:
@@ -730,6 +813,7 @@ function serialize(obj) {
   let offset = 8;
   const msgLength = calcMsgLength(obj, null);
   const buffer = Buffer.alloc(8 + msgLength);
+  let dataView;
 
   buffer[0] = 1;
   buffer.writeUInt32LE(msgLength + 8, 4);
@@ -855,9 +939,13 @@ function serialize(obj) {
         });
         break;
       // long
-      case 7:
+      case 7: {
+        const view = dataView ??= new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
         obj.forEach(l => {
-          if (l === null || l === undefined || Number.isNaN(l)) {
+          if (Number.isSafeInteger(l)) {
+            view.setUint32(offset, l, true);
+            view.setInt32(offset + 4, Math.floor(l / TWO_TO_32), true);
+          } else if (l === null || l === undefined || Number.isNaN(l)) {
             buffer.writeBigInt64LE(LONG_NULL, offset);
           } else if (l === Infinity) {
             buffer.writeBigInt64LE(LONG_POSITIVE_INFINITY, offset);
@@ -870,30 +958,33 @@ function serialize(obj) {
           offset += 8;
         });
         break;
+      }
       // float
-      case 9:
+      case 9: {
+        const view = dataView ??= new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
         obj.forEach(f => {
-          buffer.writeDoubleLE(f, offset);
+          view.setFloat64(offset, f, true);
           offset += 8;
         });
         break;
+      }
       // symbol
       case 11:
         obj.forEach(s => {
-          buffer.write(s, offset);
-          offset += s.length;
+          offset += buffer.write(s, offset, 'utf8');
           buffer[offset++] = 0;
         });
         break;
       // timestamp
       case 12:
         obj.forEach(d => {
-          if (d) {
-            const ns = 1000000n * BigInt(d.getTime() - MS_DIFF);
-            buffer.writeBigInt64LE(ns, offset);
-          } else {
-            buffer.writeBigInt64LE(LONG_NULL, offset);
+          let ns = LONG_NULL;
+          if (typeof d === 'bigint') {
+            ns = d;
+          } else if (d) {
+            ns = 1000000n * BigInt(d.getTime() - MS_DIFF);
           }
+          buffer.writeBigInt64LE(ns, offset);
           offset += 8;
         });
         break;
@@ -930,4 +1021,4 @@ function serialize(obj) {
 
 const ACK = Buffer.from('010200000a0000006500', 'hex');
 
-export default { deserialize, serialize, ACK };
+export default { deserialize, serialize, ACK, DEFAULT_MAX_MESSAGE_SIZE };

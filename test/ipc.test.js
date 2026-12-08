@@ -1,3 +1,4 @@
+import { expect, test } from 'vitest';
 import IPC from '../src/ipc';
 
 function d(hexString, useBigInt = false, includeNanosecond = false, dateToMillisecond = false) {
@@ -152,6 +153,21 @@ test('deserialize/serialize long list', () => {
   expect(s(obj)).toBe(msg);
 });
 
+test('long vectors preserve the wire bytes from safe integers and retain wide BigInts', () => {
+  const kind = Symbol.for('kType');
+  const safe = [-Number.MAX_SAFE_INTEGER, -4294967297, -4294967296, -1, 0, 1, 4294967295, 4294967296, Number.MAX_SAFE_INTEGER];
+  const exact = safe.map(value => BigInt(value));
+  safe[kind] = exact[kind] = 'j';
+  expect(s(safe)).toBe(s(exact));
+  expect(d(s(safe))).toStrictEqual(safe);
+
+  const wide = [-9223372036854775806n, -9007199254740993n, 9007199254740993n, 9223372036854775806n];
+  const rounded = wide.map(value => Number(value));
+  wide[kind] = rounded[kind] = 'j';
+  expect(d(s(wide))).toStrictEqual(rounded);
+  expect(d(s(wide), true)).toStrictEqual(wide);
+});
+
 test('deserialize real', () => {
   expect(d('010000000d000000f80000c642')).toBe(99);
   expect(d('010000000d000000f80000c0ff')).toBe(NaN);
@@ -243,6 +259,21 @@ test('deserialize/serialize symbols', () => {
   expect(s(obj)).toBe(msg);
 });
 
+test('round trips UTF-8 symbols and dictionary keys', () => {
+  const symbols = ['café', '東京'];
+  symbols[Symbol.for('kType')] = 's';
+  expect(d(s(symbols))).toStrictEqual(symbols);
+  expect(d(s({ café: 42, 東京: 43 }))).toStrictEqual({ café: 42, 東京: 43 });
+});
+
+test('decodes repeated UTF-8 symbols when a vector exceeds the symbol cache limit', () => {
+  const repeats = ['AAPL', '東京', '', 'a', 'café', 'long-symbol'];
+  const symbols = Array.from({ length: 96 }, (_, i) => repeats[i % repeats.length]);
+  symbols.push(...Array.from({ length: 96 }, (_, i) => String(i)), ...repeats);
+  symbols[Symbol.for('kType')] = 's';
+  expect(d(s(symbols))).toStrictEqual(symbols);
+});
+
 test('deserialize timestamp', () => {
   expect(d('0100000011000000f4605fe30e6849f709')).toStrictEqual(new Date('2022-10-03T14:42:56.864Z'));
   expect(d('0100000011000000f40000000000000080')).toBe(null);
@@ -277,6 +308,39 @@ test('deserialize timestamp list include nanosecond', () => {
   const obj = ['2022-10-29T22:31:32.842033999', '', '', ''];
   obj[Symbol.for('kType')] = 'p';
   expect(d(msg, false, true)).toStrictEqual(obj);
+});
+
+test('decodes timestamps immediately before the q epoch', () => {
+  const atom = '0100000011000000f4ffffffffffffffff';
+  const vector = '01000000160000000c0001000000ffffffffffffffff';
+  const date = new Date('1999-12-31T23:59:59.999Z');
+  const nanosecond = '1999-12-31T23:59:59.999999999';
+
+  expect(d(atom)).toStrictEqual(date);
+  expect(d(atom, false, true)).toBe(nanosecond);
+  expect(IPC.deserialize(Buffer.from(atom, 'hex'), false, true, false, undefined, 'date')).toStrictEqual(date);
+  expect(IPC.deserialize(Buffer.from(atom, 'hex'), false, false, false, undefined, 'iso')).toBe(nanosecond);
+  expect(d(vector)[0]).toStrictEqual(date);
+  expect(d(vector, false, true)[0]).toBe(nanosecond);
+});
+
+test.each([37000n, 1700000n])('preserves ISO timestamp output for a %s nanosecond interval', step => {
+  const count = 100;
+  const payload = Buffer.alloc(14 + count * 8);
+  payload[0] = 1;
+  payload.writeUInt32LE(payload.length, 4);
+  payload[8] = 12;
+  payload.writeUInt32LE(count, 10);
+  const epoch = Date.parse('2000-01-01T00:00:00Z');
+  const expected = [];
+  for (let index = 0; index < count; index++) {
+    const ns = BigInt(index) * step;
+    payload.writeBigInt64LE(ns, 14 + index * 8);
+    const date = new Date(epoch + Number(ns / 1000000n));
+    expected.push(date.toISOString().slice(0, -1) + String(ns % 1000000n).padStart(6, '0'));
+  }
+  expected[Symbol.for('kType')] = 'p';
+  expect(IPC.deserialize(payload, false, true)).toStrictEqual(expected);
 });
 
 
@@ -577,4 +641,6 @@ test('decompression', () => {
   const obj = Array.from({ length: 2000 }, (_v, _k) => true);
   obj[Symbol.for('kType')] = 'b';
   expect(d(msg)).toStrictEqual(obj);
+  expect(() => IPC.deserialize(Buffer.from(msg, 'hex'), false, false, false, 1024))
+    .toThrow('INVALID_IPC_DECOMPRESSED_LENGTH');
 });

@@ -5,11 +5,13 @@
  * https://opensource.org/licenses/MIT
  */
 
-import { babel } from '@rollup/plugin-babel';
+import { isBuiltin } from 'node:module';
+import { transformAsync } from '@babel/core';
 import terser from '@rollup/plugin-terser';
 
 export default {
   input: 'src/index.js',
+  external: isBuiltin,
   output: {
     file: 'jkdb.min.js',
     format: 'cjs',
@@ -17,10 +19,12 @@ export default {
     compact: true
   },
   plugins: [
-    babel({
-      babelHelpers: 'bundled',
-      exclude: 'node_modules/**'
-    }),
+    {
+      name: 'babel',
+      renderChunk(code, { fileName }) {
+        return transformAsync(code, { filename: fileName });
+      }
+    },
     terser()
   ]
 };
